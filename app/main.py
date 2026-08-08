@@ -21,7 +21,7 @@ from fastapi.responses import Response, StreamingResponse
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from openpyxl import Workbook
-from mcp.types import ToolAnnotations
+from mcp_types import ToolAnnotations
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
