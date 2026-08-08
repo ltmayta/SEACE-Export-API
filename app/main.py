@@ -21,6 +21,9 @@ from fastapi.responses import Response, StreamingResponse
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from openpyxl import Workbook
+from mcp.server.security.transport import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -369,6 +372,11 @@ def _store_download(content: bytes, filename: str) -> str:
         "Objeto permitido: servicios (65) u obras (64). Use fechas para días exactos, "
         "o inicio y fin para un rango inclusivo. No acepta URLs, consultas libres, código, "
         "comandos ni otros orígenes de datos."
+       annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
     ),
     structured_output=False,
 )
