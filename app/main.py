@@ -372,7 +372,8 @@ def _store_download(content: bytes, filename: str) -> str:
         "Objeto permitido: servicios (65) u obras (64). Use fechas para días exactos, "
         "o inicio y fin para un rango inclusivo. No acepta URLs, consultas libres, código, "
         "comandos ni otros orígenes de datos."
-       annotations=ToolAnnotations(
+    ),
+        annotations=ToolAnnotations(
         readOnlyHint=False,
         destructiveHint=False,
         idempotentHint=True,
