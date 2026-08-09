@@ -373,7 +373,7 @@ def _store_download(content: bytes, filename: str) -> str:
         "comandos ni otros orígenes de datos."
     ),
         annotations=ToolAnnotations(
-        readOnlyHint=False,
+        readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=True,
         openWorldHint=True,
