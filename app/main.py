@@ -75,7 +75,7 @@ _export_times: deque[float] = deque()
 _export_times_lock = Lock()
 
 mcp = MCPServer(
-    "SEACE Export",
+    "SEACE Export v3",
     description="Genera Excel con oportunidades públicas del SEACE, únicamente para Servicios u Obras.",
     instructions=(
         "Servidor de propósito único. Solo consulta el endpoint público y fijo del SEACE. "
