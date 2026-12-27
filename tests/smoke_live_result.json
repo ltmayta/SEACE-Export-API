@@ -1,0 +1,42 @@
+{
+  "ejecucion_utc": "2026-12-27T04:21:32.469940+00:00",
+  "pruebas": [
+    {
+      "objeto": "servicios",
+      "recuperacion_utc": "2026-12-27T04:21:28Z",
+      "version": "4.2.0",
+      "origen_filas": 1026,
+      "origen_procedimientos": 786,
+      "filtrados_filas": 63,
+      "filtrados_procedimientos": 37,
+      "duplicados_exactos_filtrados": 7,
+      "columnas": 42,
+      "paginacion": "SIN_INDICADORES_DE_PAGINACION",
+      "exhaustividad": "NO_CERTIFICADA",
+      "hash_xlsx_verificado": true,
+      "descarga_un_solo_uso": true,
+      "analizador_v1_3_compatible": true,
+      "comparacion_windows_20261226": {
+        "columnas_idénticas": true,
+        "filas_orden_y_valores_idénticos": true,
+        "filas_comunes": 63
+      }
+    },
+    {
+      "objeto": "obras",
+      "recuperacion_utc": "2026-12-27T04:21:32Z",
+      "version": "4.2.0",
+      "origen_filas": 212,
+      "origen_procedimientos": 193,
+      "filtrados_filas": 6,
+      "filtrados_procedimientos": 3,
+      "duplicados_exactos_filtrados": 0,
+      "columnas": 42,
+      "paginacion": "SIN_INDICADORES_DE_PAGINACION",
+      "exhaustividad": "NO_CERTIFICADA",
+      "hash_xlsx_verificado": true,
+      "descarga_un_solo_uso": true,
+      "analizador_v1_3_compatible": true
+    }
+  ]
+}

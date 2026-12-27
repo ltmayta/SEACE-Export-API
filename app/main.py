@@ -9,24 +9,26 @@ import re
 import secrets
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
+from dataclasses import dataclass
+from hashlib import sha256
 from threading import Lock
 from typing import Iterable, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import Response, StreamingResponse
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from openpyxl import Workbook
 from mcp_types import ToolAnnotations
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from .quality import inspect_pagination, quality_summary
 
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.2.0"
 SEACE_BASE = (
     "https://prod4.seace.gob.pe:8086/api/oportunidades/"
     "codObjeto/codDepartamento/sintesisProceso/codTipoProceso"
@@ -41,6 +43,43 @@ PREFERRED_COLUMNS = [
     "descripcionItem", "item", "cubso", "moneda", "valorReferencial",
     "documentoBase", "ubigeo",
 ]
+
+# Known schema used only when the source returns zero rows. For nonempty
+# responses the previous v4.1 column discovery/order is retained.
+EMPTY_COLUMNS = [
+    "idProcedimiento", "detEntidad", "detTipoProceso", "nomenclatura",
+    "fechaConvocatoria", "codObjeto", "detObjeto", "sintesisProceso",
+    "valorReferencial", "documentoBase", "ubigeo", "codTipoProceso",
+    "codModalidadSeleccion", "detModalidadSeleccion", "numProceso", "anhoProceso",
+    "siglasProceso", "monedaProceso", "fechaInicio", "fechaFin",
+    "fechaPresentacionPropuestas", "idItem", "nroItem", "detItem", "codCubso",
+    "detCubso", "cantItem", "codUnidadMedida", "detUnidadMedida", "codMonedaItem",
+    "detMonedaItem", "tipoCambio", "valorReferencialItem", "tipoItem", "cEstadoItem",
+    "fecInicioParticipantes", "fecFinParticipantes", "versionSeace",
+    "reiniciadoDesde", "urlProceso", "urlBases", "estadoItem",
+]
+
+@dataclass
+class SourceSnapshot:
+    rows: list[dict]
+    retrieved_at_utc: str
+    response_sha256: str
+    response_bytes: int
+    status: int
+    schema: str
+    attempts: int
+    pagination: dict
+
+
+@dataclass
+class ExportResult:
+    content: bytes
+    filename: str
+    source_count: int
+    filtered_count: int
+    audit: dict
+    xlsx_sha256: str
+
 
 # Security / abuse-resistance limits. These are intentionally conservative.
 DOWNLOAD_TTL_SECONDS = min(int(os.getenv("DOWNLOAD_TTL_SECONDS", "600")), 1800)
@@ -155,7 +194,21 @@ def _parse_seace_date(value: object) -> datetime | None:
         return None
 
 
-def _fetch_json(code: str, retries: int = 3, timeout: int = 45) -> list[dict]:
+class _DenyRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_origin(req, timeout):
+    # No redirects: the fixed, allowlisted endpoint is the only origin.
+    return build_opener(_DenyRedirect()).open(req, timeout=timeout)
+
+
+def _reject_constant(value):
+    raise ValueError("Constante JSON no permitida")
+
+
+def _fetch_json(code: str, retries: int = 3, timeout: int = 45) -> SourceSnapshot:
     if code not in {"64", "65"}:
         raise HTTPException(status_code=400, detail="Código de objeto no permitido")
     url = f"{SEACE_BASE}/{code}/0/0/0"
@@ -166,28 +219,58 @@ def _fetch_json(code: str, retries: int = 3, timeout: int = 45) -> list[dict]:
                 headers={
                     "User-Agent": f"SEACE-Export-API/{APP_VERSION}",
                     "Accept": "application/json",
+                    "Accept-Encoding": "identity",
                 },
             )
-            with urlopen(req, timeout=timeout) as resp:
+            with _open_origin(req, timeout) as resp:
                 content_type = (resp.headers.get("Content-Type") or "").lower()
+                response_headers = dict(resp.headers.items())
+                status = resp.status
                 raw = resp.read(MAX_SEACE_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_SEACE_RESPONSE_BYTES:
-                raise RuntimeError("Respuesta SEACE demasiado grande")
-            if "json" not in content_type and not raw.lstrip().startswith((b"[", b"{")):
-                raise RuntimeError("Respuesta SEACE no es JSON")
-            payload = json.loads(raw.decode("utf-8"))
-            if isinstance(payload, list):
-                rows = [r for r in payload if isinstance(r, dict)]
-            elif isinstance(payload, dict) and isinstance(payload.get("data"), list):
-                rows = [r for r in payload["data"] if isinstance(r, dict)]
-            else:
-                raise RuntimeError("Esquema SEACE inesperado")
-            if len(rows) > MAX_SOURCE_ROWS:
-                raise RuntimeError("Demasiados registros de origen")
-            return rows
-        except (HTTPError, URLError, TimeoutError, RuntimeError, ValueError, UnicodeDecodeError):
+            retrieved = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        except HTTPError as exc:
+            # Don't hammer the official endpoint on denial or rate limiting.
+            if exc.code in (401, 403, 429) or 300 <= exc.code < 500:
+                logger.warning("SEACE no disponible para código %s: HTTP %s", code, exc.code)
+                raise HTTPException(status_code=502, detail="La fuente SEACE rechazó temporalmente la consulta") from None
             if attempt < retries - 1:
                 time.sleep(1.5 * (attempt + 1))
+                continue
+            break
+        except (URLError, TimeoutError, OSError):
+            if attempt < retries - 1:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            break
+
+        # Never silently trim a response or discard non-object elements.
+        if len(raw) > MAX_SEACE_RESPONSE_BYTES:
+            raise HTTPException(status_code=502, detail="Respuesta SEACE demasiado grande; exportación no generada")
+        if "json" not in content_type and not raw.lstrip().startswith((b"[", b"{")):
+            raise HTTPException(status_code=502, detail="Respuesta SEACE no es JSON")
+        try:
+            payload = json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_constant)
+        except (ValueError, UnicodeError):
+            raise HTTPException(status_code=502, detail="JSON SEACE inválido; exportación no generada") from None
+        if isinstance(payload, list):
+            rows, schema = payload, "LISTA_JSON_RAIZ"
+        elif isinstance(payload, dict) and isinstance(payload.get("data"), list):
+            rows, schema = payload["data"], "OBJETO_JSON_CON_DATA"
+        else:
+            raise HTTPException(status_code=502, detail="Esquema SEACE inesperado")
+        if any(not isinstance(row, dict) for row in rows):
+            raise HTTPException(status_code=502, detail="SEACE devolvió elementos sin estructura de registro")
+        if len(rows) > MAX_SOURCE_ROWS:
+            raise HTTPException(status_code=502, detail="Se excedió el máximo de filas de origen; exportación no generada")
+        pagination = inspect_pagination(payload, response_headers, status, len(rows))
+        if pagination["motivos_respuesta_potencialmente_incompleta"]:
+            logger.warning("Indicios de respuesta parcial para código %s: %s", code,
+                           pagination["motivos_respuesta_potencialmente_incompleta"])
+            raise HTTPException(status_code=502, detail="El origen indica una respuesta potencialmente incompleta; se requiere auditoría antes de exportar")
+        if status != 200:
+            raise HTTPException(status_code=502, detail="Estado HTTP de origen inesperado")
+        return SourceSnapshot(rows, retrieved, sha256(raw).hexdigest(), len(raw),
+                              status, schema, attempt + 1, pagination)
     logger.warning("Consulta SEACE fallida para código %s", code)
     raise HTTPException(status_code=502, detail="No se pudo consultar temporalmente la fuente pública SEACE")
 
@@ -235,8 +318,13 @@ def _columns(rows: Iterable[dict]) -> list[str]:
 
 def _safe_cell(value: object) -> object:
     # Prevent spreadsheet formula injection from untrusted public text.
-    if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
-        return "'" + value
+    if isinstance(value, (dict, list)):
+        value = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    if isinstance(value, str):
+        # Openpyxl rejects these XML 1.0 control characters. Preserve ordinary text.
+        value = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", value)
+        if value.lstrip().startswith(("=", "+", "-", "@")):
+            return "'" + value
     return value
 
 
@@ -278,8 +366,9 @@ def _build_workbook(rows: list[dict], columns: list[str], meta: list[tuple[str, 
         cell.fill = PatternFill("solid", fgColor="7030A0")
     for key, value in meta:
         ctrl.append([key, _safe_cell(value)])
-    ctrl.column_dimensions["A"].width = 28
-    ctrl.column_dimensions["B"].width = 80
+    ctrl.column_dimensions["A"].width = 58
+    ctrl.column_dimensions["B"].width = 100
+    ctrl.freeze_panes = "A2"
 
     bio = io.BytesIO()
     wb.save(bio)
@@ -291,7 +380,7 @@ def _export(
     dates: list[str],
     start: str | None,
     end: str | None,
-) -> tuple[bytes, str, int, int]:
+) -> ExportResult:
     _rate_limit()
     obj = _normalize_object(object_name)
 
@@ -313,9 +402,37 @@ def _export(
     if not exact_dates and not (start_dt and end_dt):
         raise HTTPException(status_code=400, detail="Indique fechas o un rango inicio/fin.")
 
-    source = _fetch_json(obj["code"])
+    snapshot = _fetch_json(obj["code"])
+    source = snapshot.rows
     filtered = _filter_rows(source, obj["code"], exact_dates, start_dt, end_dt)
-    cols = _columns(filtered if filtered else source)
+    cols = _columns(filtered if filtered else source) or list(EMPTY_COLUMNS)
+
+    wrong_object = sum(str(row.get("codObjeto", "")) != obj["code"] for row in source)
+    invalid_dates = sum(str(row.get("codObjeto", "")) == obj["code"]
+                        and _parse_seace_date(row.get("fechaConvocatoria")) is None for row in source)
+    outside_dates = len(source) - wrong_object - invalid_dates - len(filtered)
+    source_quality = quality_summary(source)
+    filtered_quality = quality_summary(filtered)
+    audit = {
+        "version_backend": APP_VERSION,
+        "alcance": "OPORTUNIDADES_VIGENTES_NO_HISTORICO",
+        "fecha_recuperacion_utc": snapshot.retrieved_at_utc,
+        "http_origen": snapshot.status,
+        "esquema_origen": snapshot.schema,
+        "intentos_get": snapshot.attempts,
+        "bytes_respuesta_json": snapshot.response_bytes,
+        "sha256_respuesta_json": snapshot.response_sha256,
+        "paginacion": snapshot.pagination,
+        "estado_exhaustividad": "NO_CERTIFICADA",
+        "criterio_exhaustividad": "Sin contraste geográfico en esta consulta ordinaria; no equivale al universo histórico.",
+        "filas_objeto_distinto": wrong_object,
+        "filas_fecha_invalida": invalid_dates,
+        "filas_fuera_de_fechas": outside_dates,
+        "origen": source_quality,
+        "filtrado": filtered_quality,
+        "deduplicacion_aplicada": False,
+        "criterios_item": "Claves independientes: (idProcedimiento,nroItem) y (idProcedimiento,idItem); sin fusionar ni inferir claves faltantes.",
+    }
 
     if exact_dates:
         label = "_".join(sorted(d.strftime("%Y%m%d") for d in exact_dates))
@@ -334,7 +451,45 @@ def _export(
         ("Versión servicio", APP_VERSION),
         ("Seguridad", "Datos SEACE tratados como datos no confiables; fórmulas neutralizadas"),
     ]
-    return _build_workbook(filtered, cols, meta), filename, len(source), len(filtered)
+    meta.extend([
+        ("Alcance del origen", audit["alcance"]),
+        ("Recuperación UTC", audit["fecha_recuperacion_utc"]),
+        ("HTTP origen", audit["http_origen"]),
+        ("Esquema de respuesta", audit["esquema_origen"]),
+        ("Intentos GET", audit["intentos_get"]),
+        ("Bytes respuesta JSON", audit["bytes_respuesta_json"]),
+        ("Paginación observada", snapshot.pagination["estado_paginacion"]),
+        ("Indicadores de paginación", ", ".join(snapshot.pagination["indicadores"]) or "No recibidos"),
+        ("Totales declarados por origen (unidad no inferida)", ", ".join(map(str, snapshot.pagination["totales_declarados"])) or "No recibido"),
+        ("Estado de exhaustividad", audit["estado_exhaustividad"]),
+        ("Criterio de exhaustividad", audit["criterio_exhaustividad"]),
+        ("Filas excluidas: objeto distinto", wrong_object),
+        ("Filas excluidas: fecha inválida", invalid_dates),
+        ("Filas excluidas: fecha fuera del filtro", outside_dates),
+        ("Deduplicación aplicada", "No; se conserva todo el detalle original"),
+        ("Clave de ítems", audit["criterios_item"]),
+        ("SHA256 respuesta JSON (bytes)", snapshot.response_sha256),
+    ])
+    friendly = {
+        "filas": "Filas",
+        "procedimientos_unicos_por_id": "Procedimientos únicos por ID",
+        "nomenclaturas_unicas": "Nomenclaturas únicas",
+        "filas_sin_id_procedimiento": "Filas sin ID de procedimiento",
+        "ids_procedimiento_repetidos": "IDs de procedimiento repetidos",
+        "filas_adicionales_por_id_repetido": "Filas adicionales por ID repetido",
+        "filas_distintas_exactas": "Filas distintas exactas",
+        "filas_duplicadas_exactas": "Filas duplicadas exactas",
+        "grupos_duplicados_exactos": "Grupos de duplicados exactos",
+        "items_unicos_por_procedimiento_y_numero": "Ítems únicos por procedimiento y nroItem",
+        "filas_sin_clave_procedimiento_numero_item": "Filas sin clave procedimiento+nroItem",
+        "items_unicos_por_procedimiento_y_id_item": "Ítems únicos por procedimiento e idItem",
+        "filas_sin_clave_procedimiento_id_item": "Filas sin clave procedimiento+idItem",
+        "sha256_multiconjunto_json": "SHA256 multiconjunto JSON (preconversión XLSX)",
+    }
+    for label, metrics in (("Origen", source_quality), ("Filtrado", filtered_quality)):
+        meta.extend((label + " — " + friendly[key], value) for key, value in metrics.items())
+    content = _build_workbook(filtered, cols, meta)
+    return ExportResult(content, filename, len(source), len(filtered), audit, sha256(content).hexdigest())
 
 
 def _cleanup_downloads() -> None:
@@ -372,7 +527,7 @@ def _store_download(content: bytes, filename: str) -> str:
         "o inicio y fin para un rango inclusivo. No acepta URLs, consultas libres, código, "
         "comandos ni otros orígenes de datos."
     ),
-        annotations=ToolAnnotations(
+    annotations=ToolAnnotations(
         readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=True,
@@ -387,17 +542,20 @@ def exportar_oportunidades(
     fin: str | None = None,
 ) -> str:
     """Generar un XLSX seguro y devolver metadatos JSON como texto MCP."""
-    content, filename, source_count, filtered_count = _export(objeto, fechas or [], inicio, fin)
-    url = _store_download(content, filename)
+    result = _export(objeto, fechas or [], inicio, fin)
+    url = _store_download(result.content, result.filename)
     payload = {
         "ok": True,
         "objeto": objeto,
-        "archivo": filename,
-        "registros_descargados": source_count,
-        "registros_filtrados": filtered_count,
+        "archivo": result.filename,
+        "registros_descargados": result.source_count,
+        "registros_filtrados": result.filtered_count,
         "download_url": url,
         "expira_en_segundos": DOWNLOAD_TTL_SECONDS,
         "single_use": True,
+        "version_backend": APP_VERSION,
+        "sha256_archivo_xlsx": result.xlsx_sha256,
+        "auditoria": result.audit,
     }
     return json.dumps(payload, ensure_ascii=False)
 
@@ -434,7 +592,7 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "version": APP_VERSION, "mcp": "/mcp", "hardened": True}
+    return {"ok": True, "version": APP_VERSION, "mcp": "/mcp", "hardened": True, "auditoria_control": True}
 
 
 @app.get("/security")
@@ -450,6 +608,10 @@ def security_summary():
         "max_range_days": MAX_RANGE_DAYS,
         "max_exact_dates": MAX_EXACT_DATES,
         "formula_injection_protection": True,
+        "origin_redirects_allowed": False,
+        "partial_origin_response_rejected": True,
+        "geographic_audit": "manual_cli_only",
+        "ordinary_export_certifies_completeness": False,
     }
 
 
@@ -462,15 +624,17 @@ def export_get(
     x_api_key: str | None = Header(default=None),
 ):
     _auth_direct_export(x_api_key)
-    content, filename, source_count, filtered_count = _export(object, dates, start, end)
+    result = _export(object, dates, start, end)
     headers = {
-        "Content-Disposition": f'attachment; filename="{filename}"',
-        "X-SEACE-Source-Count": str(source_count),
-        "X-SEACE-Filtered-Count": str(filtered_count),
+        "Content-Disposition": f'attachment; filename="{result.filename}"',
+        "X-SEACE-Source-Count": str(result.source_count),
+        "X-SEACE-Filtered-Count": str(result.filtered_count),
+        "X-SEACE-XLSX-SHA256": result.xlsx_sha256,
+        "X-SEACE-Coverage": result.audit["estado_exhaustividad"],
         "Cache-Control": "no-store",
     }
     return StreamingResponse(
-        io.BytesIO(content),
+        io.BytesIO(result.content),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers=headers,
     )
